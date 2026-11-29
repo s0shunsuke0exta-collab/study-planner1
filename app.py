@@ -95,38 +95,39 @@ st.markdown(
 )
 
 
-def get_student_passwords_map() -> dict[str, str]:
-    """Streamlit Secrets から生徒IDごとのパスワード辞書を取得する"""
+def _get_password_for_id(user_id: str) -> str:
+    """Secrets から指定IDに対応するパスワードを取得する"""
+    uid = str(user_id or "").strip()
+    if not uid:
+        return ""
     try:
-        raw = st.secrets.get("student_passwords") or st.secrets.get("passwords") or {}
-        return {str(k).strip(): str(v).strip() for k, v in dict(raw).items() if str(k).strip()}
+        for section in ("student_passwords", "passwords", "auth"):
+            sec = st.secrets.get(section)
+            if sec and uid in sec:
+                return str(sec[uid]).strip()
+        if uid in st.secrets:
+            return str(st.secrets[uid]).strip()
     except Exception:
-        return {}
+        pass
+    return ""
 
 
-def verify_student_password(student_id: str, password_input: str) -> tuple[bool, str]:
-    """
-    指定された生徒IDに対して入力パスワードを検証する。
-    戻り値: (認証成功か, メッセージ)
-    """
-    sid = str(student_id or "").strip()
-    pw_map = get_student_passwords_map()
-
-    if not pw_map:
-        return False, "Streamlit Secrets に [student_passwords] が設定されていません。管理者にパスワード設定を確認してください。"
-
-    if sid not in pw_map or not pw_map[sid]:
-        return False, f"生徒ID「{sid}」のパスワードが登録されていません。"
-
-    expected = pw_map[sid]
-    actual = str(password_input or "").strip()
-    if not actual:
+def _check_credentials(user_id: str, password: str) -> tuple[bool, str]:
+    """IDとパスワードの組み合わせを検証する"""
+    uid = str(user_id or "").strip()
+    pw = str(password or "").strip()
+    if not uid:
+        return False, "IDを入力してください。"
+    if not pw:
         return False, "パスワードを入力してください。"
 
-    if hmac.compare_digest(actual, expected):
-        return True, "認証に成功しました。"
+    expected = _get_password_for_id(uid)
+    if not expected:
+        return False, "IDまたはパスワードが正しくありません。"
 
-    return False, "パスワードが正しくありません。"
+    if hmac.compare_digest(pw, expected):
+        return True, ""
+    return False, "IDまたはパスワードが正しくありません。"
 
 
 def get_monday_of_week(target_day: date) -> date:
@@ -161,7 +162,7 @@ def save_task_edits(
     start_time_str: str,
     minutes_needed: int,
 ) -> bool:
-    """タスクの開始時刻・所要時間（および関連項目）を Google Sheets に保存する"""
+    """タスクの開始時刻・所要時間（および関連項目）を保存する"""
     try:
         return bool(
             update_task(
@@ -379,53 +380,42 @@ def render_weekly_calendar_html(
     )
 
 
-# --- 上部ヘッダー（生徒ID・パスワード認証） ---
-if "authed_student_id" not in st.session_state:
-    st.session_state["authed_student_id"] = ""
+# --- ID・パスワード入力画面 ---
+if "logged_in_id" not in st.session_state:
+    st.session_state["logged_in_id"] = ""
 
-top_col1, top_col2 = st.columns([3, 1])
+if not st.session_state["logged_in_id"]:
+    st.title("📘 学習計画マネージャー")
+    st.caption("IDとパスワードを入力して開いてください。")
 
-with top_col1:
-    student_id = st.text_input(
-        "生徒ID",
-        value=st.session_state.get("student_id", "s01"),
-        help="本名ではなく、決められたIDを入力してください",
-    ).strip()
-    st.session_state["student_id"] = student_id
+    with st.form("login_form", clear_on_submit=False):
+        input_id = st.text_input("ID（生徒ID）", value=st.session_state.get("student_id", ""))
+        input_pw = st.text_input("パスワード", type="password")
+        login_btn = st.form_submit_button("開く", use_container_width=True)
 
-with top_col2:
-    st.caption("現在の対象ID")
-    st.markdown(f"**`{student_id or '未入力'}`**")
-
-if not student_id:
-    st.info("生徒IDを入力してください。")
-    st.stop()
-
-is_authenticated = st.session_state.get("authed_student_id") == student_id
-
-if not is_authenticated:
-    with st.form(f"student_auth_form_{student_id}", clear_on_submit=True):
-        st.markdown(f"**生徒ID「`{student_id}`」のパスワードを入力してください**")
-        password_input = st.text_input("パスワード", type="password")
-        auth_submitted = st.form_submit_button("認証して表示", use_container_width=True)
-
-    if auth_submitted:
-        ok, msg = verify_student_password(student_id, password_input)
+    if login_btn:
+        ok, err_msg = _check_credentials(input_id, input_pw)
         if ok:
-            st.session_state["authed_student_id"] = student_id
+            clean_id = input_id.strip()
+            st.session_state["logged_in_id"] = clean_id
+            st.session_state["student_id"] = clean_id
             st.session_state["editing_task_id"] = None
             st.rerun()
         else:
-            st.error(msg)
+            st.error(err_msg)
 
     st.stop()
 
-auth_bar_left, auth_bar_right = st.columns([4, 1])
-with auth_bar_left:
-    st.success(f"生徒ID「`{student_id}`」で認証済みです。")
-with auth_bar_right:
-    if st.button("ログアウト", key=f"logout_{student_id}", use_container_width=True):
-        st.session_state["authed_student_id"] = ""
+student_id = str(st.session_state["logged_in_id"]).strip()
+st.session_state["student_id"] = student_id
+
+# --- 上部ヘッダー（ログイン中のID・ログアウト） ---
+top_col1, top_col2 = st.columns([4, 1])
+with top_col1:
+    st.markdown(f"**対象ID：`{student_id}`**")
+with top_col2:
+    if st.button("閉じる（ログアウト）", use_container_width=True):
+        st.session_state["logged_in_id"] = ""
         st.session_state["editing_task_id"] = None
         st.rerun()
 
