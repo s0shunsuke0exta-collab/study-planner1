@@ -1,4 +1,6 @@
-from datetime import date
+from datetime import date, datetime
+import hashlib
+import os
 from typing import Any
 import uuid
 import gspread
@@ -22,9 +24,12 @@ HEADERS = [
     "is_completed",
 ]
 
+CREDENTIALS_WORKSHEET_NAME = "credentials"
+CREDENTIALS_HEADERS = ["student_id", "secondary_id", "password_hash", "updated_at"]
 
-def _get_worksheet() -> gspread.Worksheet:
-    """Streamlit Secrets の認証情報を使って対象ワークシートを取得する"""
+
+def _get_spreadsheet() -> gspread.Spreadsheet:
+    """Streamlit Secrets の認証情報を使って対象スプレッドシートを取得する"""
     if "gcp_service_account" not in st.secrets:
         raise ValueError("Streamlit Secrets に [gcp_service_account] が設定されていません。")
     if "gsheets" not in st.secrets:
@@ -46,9 +51,16 @@ def _get_worksheet() -> gspread.Worksheet:
     spreadsheet_id = str(gsheets_cfg.get("spreadsheet_id", "")).strip()
     if not spreadsheet_id:
         raise ValueError("Streamlit Secrets の [gsheets] に spreadsheet_id が設定されていません。")
+
+    return client.open_by_key(spreadsheet_id)
+
+
+def _get_worksheet() -> gspread.Worksheet:
+    """タスク保存用の対象ワークシートを取得する"""
+    sh = _get_spreadsheet()
+    gsheets_cfg = dict(st.secrets["gsheets"])
     worksheet_name = str(gsheets_cfg.get("worksheet_name", "tasks")).strip() or "tasks"
 
-    sh = client.open_by_key(spreadsheet_id)
     try:
         ws = sh.worksheet(worksheet_name)
     except gspread.WorksheetNotFound:
@@ -59,6 +71,93 @@ def _get_worksheet() -> gspread.Worksheet:
         ws.update("A1:I1", [HEADERS])
 
     return ws
+
+
+def _get_credentials_worksheet() -> gspread.Worksheet:
+    """認証情報（生徒ID・もう一つのID・パスワードハッシュ）用のワークシートを取得する"""
+    sh = _get_spreadsheet()
+    try:
+        ws = sh.worksheet(CREDENTIALS_WORKSHEET_NAME)
+    except gspread.WorksheetNotFound:
+        ws = sh.add_worksheet(
+            title=CREDENTIALS_WORKSHEET_NAME,
+            rows=200,
+            cols=len(CREDENTIALS_HEADERS),
+        )
+
+    first_row = ws.row_values(1)
+    if not first_row or first_row != CREDENTIALS_HEADERS:
+        ws.update("A1:D1", [CREDENTIALS_HEADERS])
+
+    return ws
+
+
+def _hash_password(password: str, salt_hex: str | None = None) -> str:
+    """パスワードをソルト付きPBKDF2ハッシュ文字列にする（形式: salt$hash）"""
+    pw = str(password)
+    if salt_hex is None:
+        salt = os.urandom(16)
+    else:
+        salt = bytes.fromhex(salt_hex)
+    digest = hashlib.pbkdf2_hmac("sha256", pw.encode("utf-8"), salt, 120_000)
+    return f"{salt.hex()}${digest.hex()}"
+
+
+def _verify_password_hash(password: str, stored_value: str) -> bool:
+    """保存された 'salt$hash' と入力パスワードを照合する"""
+    if not stored_value or "$" not in stored_value:
+        return False
+    salt_hex, expected_hex = stored_value.split("$", 1)
+    try:
+        computed = _hash_password(password, salt_hex=salt_hex)
+        _, actual_hex = computed.split("$", 1)
+        return hashlib.compare_digest(actual_hex, expected_hex)
+    except Exception:
+        return False
+
+
+def authenticate_or_register_user(
+    user_id: str,
+    password: str,
+    secondary_id: str = "",
+) -> tuple[bool, str]:
+    """
+    生徒ID・もう一つのID・パスワードを検証する。
+    - 未登録のIDの場合：入力されたもう一つのIDとパスワードを登録して認証成功とする
+    - 登録済みのIDの場合：もう一つのIDとパスワードが一致すれば認証成功とする
+    """
+    uid = str(user_id or "").strip()
+    sec_id = str(secondary_id or "").strip()
+    pw = str(password or "").strip()
+
+    if not uid:
+        return False, "生徒IDを入力してください。"
+    if not sec_id:
+        return False, "もう一つのIDを入力してください。"
+    if not pw:
+        return False, "パスワードを入力してください。"
+
+    ws = _get_credentials_worksheet()
+    values = ws.get_all_values()
+
+    for row in values[1:]:
+        row_uid = str(row[0]).strip() if len(row) > 0 else ""
+        row_sec_id = str(row[1]).strip() if len(row) > 1 else ""
+        row_hash = str(row[2]).strip() if len(row) > 2 else ""
+
+        if row_uid == uid:
+            if not row_hash:
+                return False, "パスワード情報が破損しています。管理者に確認してください。"
+            if row_sec_id != sec_id:
+                return False, "生徒IDと「もう一つのID」が一致しません。"
+            if not _verify_password_hash(pw, row_hash):
+                return False, "パスワードが正しくありません。"
+            return True, "ログインしました。"
+
+    new_hash = _hash_password(pw)
+    now_str = datetime.now().isoformat(timespec="seconds")
+    ws.append_row([uid, sec_id, new_hash, now_str], value_input_option="USER_ENTERED")
+    return True, "初回パスワードと「もう一つのID」を登録して開きました。"
 
 
 def _parse_bool(val: Any) -> bool:

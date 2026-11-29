@@ -367,7 +367,7 @@ if not st.session_state["logged_in_id"]:
     if login_btn:
         clean_secondary_id = input_secondary_id.strip()
         try:
-            ok, msg = authenticate_or_register_user(input_id, input_pw)
+            ok, msg = authenticate_or_register_user(input_id, input_pw, clean_secondary_id)
         except Exception as e:
             st.error(f"認証処理でエラーが発生しました: {e}")
             ok, msg = False, ""
@@ -393,9 +393,9 @@ st.session_state["student_id"] = student_id
 top_col1, top_col2 = st.columns([4, 1])
 with top_col1:
     if secondary_id:
-        st.markdown(f"**生徒ID：`{student_id}` ｜ もう一つのID：`{secondary_id}`**")
+        st.markdown(f"**対象ID：`{student_id}` ｜ もう一つのID：`{secondary_id}`**")
     else:
-        st.markdown(f"**生徒ID：`{student_id}`**")
+        st.markdown(f"**対象ID：`{student_id}`**")
 with top_col2:
     if st.button("閉じる（ログアウト）", use_container_width=True):
         st.session_state["logged_in_id"] = ""
