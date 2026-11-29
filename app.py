@@ -345,29 +345,22 @@ def render_weekly_calendar_html(
     )
 
 
-# --- ID・もう一つのID・パスワード入力画面（初回入力がそのままパスワードとして登録される） ---
+# --- ID・パスワード入力画面（初回入力がそのままパスワードとして登録される） ---
 if "logged_in_id" not in st.session_state:
     st.session_state["logged_in_id"] = ""
-if "secondary_id" not in st.session_state:
-    st.session_state["secondary_id"] = ""
 
 if not st.session_state["logged_in_id"]:
     st.title("📘 学習計画マネージャー")
-    st.caption("生徒ID・もう一つのID・パスワードを入力して開いてください（初めて使うIDは、最初に入力したパスワードが登録されます）。")
+    st.caption("IDとパスワードを入力して開いてください（初めて使うIDは、最初に入力したパスワードが登録されます）。")
 
     with st.form("login_form", clear_on_submit=False):
-        input_id = st.text_input("生徒ID", value=st.session_state.get("student_id", ""))
-        input_secondary_id = st.text_input(
-            "もう一つのID（クラス・グループ・識別IDなど）",
-            value=st.session_state.get("secondary_id", ""),
-        )
+        input_id = st.text_input("ID", value=st.session_state.get("student_id", ""))
         input_pw = st.text_input("パスワード", type="password")
         login_btn = st.form_submit_button("開く", use_container_width=True)
 
     if login_btn:
-        clean_secondary_id = input_secondary_id.strip()
         try:
-            ok, msg = authenticate_or_register_user(input_id, input_pw, clean_secondary_id)
+            ok, msg = authenticate_or_register_user(input_id, input_pw)
         except Exception as e:
             st.error(f"認証処理でエラーが発生しました: {e}")
             ok, msg = False, ""
@@ -376,7 +369,6 @@ if not st.session_state["logged_in_id"]:
             clean_id = input_id.strip()
             st.session_state["logged_in_id"] = clean_id
             st.session_state["student_id"] = clean_id
-            st.session_state["secondary_id"] = clean_secondary_id
             st.session_state["editing_task_id"] = None
             st.session_state["auth_notice"] = msg
             st.rerun()
@@ -386,20 +378,15 @@ if not st.session_state["logged_in_id"]:
     st.stop()
 
 student_id = str(st.session_state["logged_in_id"]).strip()
-secondary_id = str(st.session_state.get("secondary_id", "")).strip()
 st.session_state["student_id"] = student_id
 
 # --- 上部ヘッダー（ログイン中のID・ログアウト） ---
 top_col1, top_col2 = st.columns([4, 1])
 with top_col1:
-    if secondary_id:
-        st.markdown(f"**対象ID：`{student_id}` ｜ もう一つのID：`{secondary_id}`**")
-    else:
-        st.markdown(f"**対象ID：`{student_id}`**")
+    st.markdown(f"**対象ID：`{student_id}`**")
 with top_col2:
     if st.button("閉じる（ログアウト）", use_container_width=True):
         st.session_state["logged_in_id"] = ""
-        st.session_state["secondary_id"] = ""
         st.session_state["editing_task_id"] = None
         st.rerun()
 

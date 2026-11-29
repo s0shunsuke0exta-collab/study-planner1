@@ -25,7 +25,7 @@ HEADERS = [
 ]
 
 CREDENTIALS_WORKSHEET_NAME = "credentials"
-CREDENTIALS_HEADERS = ["student_id", "secondary_id", "password_hash", "updated_at"]
+CREDENTIALS_HEADERS = ["student_id", "password_hash", "updated_at"]
 
 
 def _get_spreadsheet() -> gspread.Spreadsheet:
@@ -74,7 +74,7 @@ def _get_worksheet() -> gspread.Worksheet:
 
 
 def _get_credentials_worksheet() -> gspread.Worksheet:
-    """認証情報（生徒ID・もう一つのID・パスワードハッシュ）用のワークシートを取得する"""
+    """IDとパスワード（ハッシュ）を保存するワークシートを取得・作成する"""
     sh = _get_spreadsheet()
     try:
         ws = sh.worksheet(CREDENTIALS_WORKSHEET_NAME)
@@ -87,7 +87,7 @@ def _get_credentials_worksheet() -> gspread.Worksheet:
 
     first_row = ws.row_values(1)
     if not first_row or first_row != CREDENTIALS_HEADERS:
-        ws.update("A1:D1", [CREDENTIALS_HEADERS])
+        ws.update("A1:C1", [CREDENTIALS_HEADERS])
 
     return ws
 
@@ -116,24 +116,17 @@ def _verify_password_hash(password: str, stored_value: str) -> bool:
         return False
 
 
-def authenticate_or_register_user(
-    user_id: str,
-    password: str,
-    secondary_id: str = "",
-) -> tuple[bool, str]:
+def authenticate_or_register_user(user_id: str, password: str) -> tuple[bool, str]:
     """
-    生徒ID・もう一つのID・パスワードを検証する。
-    - 未登録のIDの場合：入力されたもう一つのIDとパスワードを登録して認証成功とする
-    - 登録済みのIDの場合：もう一つのIDとパスワードが一致すれば認証成功とする
+    IDとパスワードを検証する。
+    - 未登録のIDの場合：最初に入力したパスワードを登録して認証成功とする
+    - 登録済みのIDの場合：登録済みパスワードと一致すれば認証成功とする
     """
     uid = str(user_id or "").strip()
-    sec_id = str(secondary_id or "").strip()
     pw = str(password or "").strip()
 
     if not uid:
-        return False, "生徒IDを入力してください。"
-    if not sec_id:
-        return False, "もう一つのIDを入力してください。"
+        return False, "IDを入力してください。"
     if not pw:
         return False, "パスワードを入力してください。"
 
@@ -142,22 +135,18 @@ def authenticate_or_register_user(
 
     for row in values[1:]:
         row_uid = str(row[0]).strip() if len(row) > 0 else ""
-        row_sec_id = str(row[1]).strip() if len(row) > 1 else ""
-        row_hash = str(row[2]).strip() if len(row) > 2 else ""
-
+        row_hash = str(row[1]).strip() if len(row) > 1 else ""
         if row_uid == uid:
             if not row_hash:
                 return False, "パスワード情報が破損しています。管理者に確認してください。"
-            if row_sec_id != sec_id:
-                return False, "生徒IDと「もう一つのID」が一致しません。"
-            if not _verify_password_hash(pw, row_hash):
-                return False, "パスワードが正しくありません。"
-            return True, "ログインしました。"
+            if _verify_password_hash(pw, row_hash):
+                return True, "ログインしました。"
+            return False, "パスワードが正しくありません。"
 
     new_hash = _hash_password(pw)
     now_str = datetime.now().isoformat(timespec="seconds")
-    ws.append_row([uid, sec_id, new_hash, now_str], value_input_option="USER_ENTERED")
-    return True, "初回パスワードと「もう一つのID」を登録して開きました。"
+    ws.append_row([uid, new_hash, now_str], value_input_option="USER_ENTERED")
+    return True, "初回パスワードを設定して開きました。"
 
 
 def _parse_bool(val: Any) -> bool:
