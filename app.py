@@ -1,13 +1,8 @@
 from datetime import date, datetime, time, timedelta
-from io import BytesIO
+import sqlite3
 from pathlib import Path
-from reportlab.lib import colors
-from reportlab.lib.pagesizes import A4, landscape
-from reportlab.lib.styles import ParagraphStyle
-from reportlab.pdfbase import pdfmetrics
-from reportlab.pdfbase.ttfonts import TTFont
-from reportlab.platypus import Paragraph, SimpleDocTemplate, Table, TableStyle
 import streamlit as st
+import streamlit.components.v1 as components
 import storage
 from storage import (
     add_task,
@@ -36,13 +31,6 @@ DEFAULT_START_HOUR = 8
 DEFAULT_END_HOUR = 20
 DEFAULT_TASK_START_TIME = time(18, 0)
 DEFAULT_TASK_START_STR = "18:00"
-
-JP_FONT_CANDIDATES = [
-    Path("C:/Windows/Fonts/msgothic.ttc"),
-    Path("C:/Windows/Fonts/meiryo.ttc"),
-    Path("C:/Windows/Fonts/YuGothR.ttc"),
-    Path("C:/Windows/Fonts/BIZ-UDGothicR.ttc"),
-]
 
 st.markdown(
     """
@@ -142,7 +130,6 @@ def save_task_edits(
 ) -> bool:
     """
     タスクの開始時刻・所要時間（および関連項目）を保存する。
-    storage 側に更新関数があればそれを使い、なければ SQLite / 追加・削除で安全に反映する。
     """
     if hasattr(storage, "update_task"):
         try:
@@ -180,11 +167,8 @@ def save_task_edits(
         except Exception:
             pass
 
-    # study_plans.db に直接更新を試みるフォールバック
     db_path = getattr(storage, "DB_PATH", None) or Path("study_plans.db")
     if Path(db_path).exists():
-        import sqlite3
-
         try:
             conn = sqlite3.connect(str(db_path))
             cur = conn.cursor()
@@ -279,176 +263,6 @@ def calculate_week_totals(
             ordered_subjects[s] = mins
 
     return week_total, daily_totals, ordered_subjects
-
-
-def _register_jp_font() -> str:
-    """日本語フォントを登録してフォント名を返す（見つからない場合はHelvetica）"""
-    font_name = "JPFont"
-    if font_name in pdfmetrics.getRegisteredFontNames():
-        return font_name
-
-    for font_path in JP_FONT_CANDIDATES:
-        if font_path.exists():
-            try:
-                if font_path.suffix.lower() == ".ttc":
-                    pdfmetrics.registerFont(TTFont(font_name, str(font_path), subfontIndex=0))
-                else:
-                    pdfmetrics.registerFont(TTFont(font_name, str(font_path)))
-                return font_name
-            except Exception:
-                continue
-
-    return "Helvetica"
-
-
-def build_calendar_pdf_bytes(
-    student_id: str,
-    days: list[date],
-    tasks: list[dict],
-    start_hour: int = DEFAULT_START_HOUR,
-    end_hour: int = DEFAULT_END_HOUR,
-    interval_minutes: int = 60,
-) -> bytes:
-    """
-    横：日にち（月〜日）、縦：時間の表形式PDFを生成する。
-    """
-    interval_minutes = interval_minutes if interval_minutes in (60, 30, 15) else 60
-    week_total, daily_totals, subject_totals = calculate_week_totals(days, tasks)
-    font_name = _register_jp_font()
-
-    buffer = BytesIO()
-    page_size = landscape(A4)
-    doc = SimpleDocTemplate(
-        buffer,
-        pagesize=page_size,
-        leftMargin=20,
-        rightMargin=20,
-        topMargin=20,
-        bottomMargin=20,
-    )
-
-    title_style = ParagraphStyle(
-        "TitleStyle",
-        fontName=font_name,
-        fontSize=12,
-        leading=16,
-        spaceAfter=4,
-    )
-    sub_style = ParagraphStyle(
-        "SubStyle",
-        fontName=font_name,
-        fontSize=8.5,
-        leading=12,
-        spaceAfter=8,
-        textColor=colors.HexColor("#334155"),
-    )
-    cell_style = ParagraphStyle(
-        "CellStyle",
-        fontName=font_name,
-        fontSize=7.5,
-        leading=9,
-    )
-
-    title_p = Paragraph(
-        f"1週間スケジュール（{student_id}）：{days[0].strftime('%m/%d')}（月）〜 {days[-1].strftime('%m/%d')}（日）",
-        title_style,
-    )
-    subj_text = " / ".join(f"{k}:{v}分" for k, v in subject_totals.items())
-    summary_p = Paragraph(
-        f"週間合計：{week_total}分" + (f" ｜ 教科別：{subj_text}" if subj_text else ""),
-        sub_style,
-    )
-
-    total_minutes = max(interval_minutes, (end_hour - start_hour) * 60)
-    num_slots = total_minutes // interval_minutes
-
-    tasks_by_date: dict[date, list[dict]] = {d: [] for d in days}
-    for t in tasks:
-        try:
-            d_val = date.fromisoformat(t["due_date"])
-        except Exception:
-            continue
-        if d_val in tasks_by_date:
-            tasks_by_date[d_val].append(t)
-
-    slot_entries: dict[tuple[int, int], list[dict]] = {}
-    for d_idx, d in enumerate(days):
-        for t in tasks_by_date.get(d, []):
-            hh, mm = parse_start_hm(t.get("start_time") or DEFAULT_TASK_START_STR)
-            start_m = (hh * 60 + mm) - (start_hour * 60)
-            dur = get_task_duration_minutes(t)
-            end_m = start_m + dur
-            if end_m <= 0 or start_m >= total_minutes:
-                continue
-            vis_start = max(0, start_m)
-            slot_idx = min(num_slots - 1, vis_start // interval_minutes)
-            slot_entries.setdefault((slot_idx, d_idx), []).append(t)
-
-    header_row = ["時間"] + [f"{d.strftime('%m/%d')}({WEEKDAY_LABELS[d.weekday()]})" for d in days]
-    table_data: list[list] = [header_row]
-
-    style_cmds = [
-        ("FONTNAME", (0, 0), (-1, -1), font_name),
-        ("FONTSIZE", (0, 0), (-1, 0), 8.5),
-        ("FONTSIZE", (0, 1), (0, -1), 7.5),
-        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#e2e8f0")),
-        ("BACKGROUND", (0, 1), (0, -2), colors.HexColor("#f8fafc")),
-        ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#f1f5f9")),
-        ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#94a3b8")),
-        ("VALIGN", (0, 0), (-1, -1), "TOP"),
-        ("ALIGN", (0, 0), (0, -1), "CENTER"),
-        ("ALIGN", (1, 0), (-1, 0), "CENTER"),
-        ("ALIGN", (1, -1), (-1, -1), "CENTER"),
-        ("TOPPADDING", (0, 0), (-1, -1), 2),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 2),
-        ("LEFTPADDING", (0, 0), (-1, -1), 3),
-        ("RIGHTPADDING", (0, 0), (-1, -1), 3),
-    ]
-
-    for i in range(num_slots):
-        slot_dt = datetime(2000, 1, 1, start_hour, 0) + timedelta(minutes=i * interval_minutes)
-        row: list = [slot_dt.strftime("%H:%M")]
-        for d_idx in range(7):
-            entries = slot_entries.get((i, d_idx), [])
-            if not entries:
-                row.append("")
-            else:
-                lines = []
-                for t in entries:
-                    hh, mm = parse_start_hm(t.get("start_time") or DEFAULT_TASK_START_STR)
-                    dur = get_task_duration_minutes(t)
-                    subj = t.get("subject") or "その他"
-                    done_mark = "[完了] " if t.get("is_completed") else ""
-                    lines.append(f"{done_mark}[{subj}] {t.get('title') or ''} ({hh:02d}:{mm:02d} / {dur}分)")
-                row.append(Paragraph("<br/>".join(lines), cell_style))
-                if any(t.get("is_completed") for t in entries):
-                    style_cmds.append(
-                        ("BACKGROUND", (d_idx + 1, i + 1), (d_idx + 1, i + 1), colors.HexColor("#dcfce7"))
-                    )
-                else:
-                    style_cmds.append(
-                        ("BACKGROUND", (d_idx + 1, i + 1), (d_idx + 1, i + 1), colors.HexColor("#eff6ff"))
-                    )
-        table_data.append(row)
-
-    total_row = ["1日計"] + [f"{daily_totals.get(d, 0)}分" for d in days]
-    table_data.append(total_row)
-
-    avail_w = page_size[0] - 40
-    time_w = 48
-    day_w = (avail_w - time_w) / 7.0
-    avail_h = page_size[1] - 95
-    row_h = max(12.0, avail_h / max(1, len(table_data)))
-
-    tbl = Table(
-        table_data,
-        colWidths=[time_w] + [day_w] * 7,
-        rowHeights=[18] + [row_h] * (len(table_data) - 2) + [18],
-    )
-    tbl.setStyle(TableStyle(style_cmds))
-
-    doc.build([title_p, summary_p, tbl])
-    return buffer.getvalue()
 
 
 def render_weekly_calendar_html(
@@ -808,7 +622,7 @@ week_total_mins, daily_totals, subject_totals = calculate_week_totals(days_7, ta
 st.subheader("🗓️ 1週間スケジュール（月曜始まり ／ 横:日にち・縦:時間）")
 st.caption("🟦 未完了の予定 ｜ 🟩 完了した予定（完了しても時間割に残り、1つのブロックで表示されます）")
 
-nav_prev, nav_now, nav_next, nav_label, nav_pdf = st.columns([1, 1, 1, 3, 2])
+nav_prev, nav_now, nav_next, nav_label, nav_print = st.columns([1, 1, 1, 3, 2])
 with nav_prev:
     if st.button("← 前の週", use_container_width=True):
         st.session_state["week_offset"] -= 1
@@ -824,6 +638,23 @@ with nav_next:
 with nav_label:
     st.markdown(
         f"**{week_title_tag}：{week_monday.strftime('%m/%d')}（月）〜 {week_sunday.strftime('%m/%d')}（日）**"
+    )
+with nav_print:
+    components.html(
+        """
+        <button onclick="window.parent.print()" style="
+            width:100%;
+            padding:0.42rem 0.75rem;
+            border-radius:0.5rem;
+            border:1px solid #cbd5e1;
+            background-color:#ffffff;
+            color:#0f172a;
+            font-weight:600;
+            font-size:0.9rem;
+            cursor:pointer;
+        ">🖨️ 印刷 / PDF保存</button>
+        """,
+        height=44,
     )
 
 # --- 1週間の合計勉強時間 & 教科ごとの合計時間 ---
@@ -866,23 +697,6 @@ with opt_col3:
         index=0,
     )
     interval_minutes = INTERVAL_OPTIONS[selected_interval_label]
-
-with nav_pdf:
-    pdf_bytes = build_calendar_pdf_bytes(
-        student_id=student_id,
-        days=days_7,
-        tasks=tasks,
-        start_hour=start_hour,
-        end_hour=end_hour,
-        interval_minutes=interval_minutes,
-    )
-    st.download_button(
-        label="📄 スケジュールをPDFでダウンロード",
-        data=pdf_bytes,
-        file_name=f"schedule_{student_id}_{week_monday.isoformat()}.pdf",
-        mime="application/pdf",
-        use_container_width=True,
-    )
 
 if end_hour <= start_hour:
     st.warning("スケジュール終了時刻は開始時刻より後の時刻を選んでください。")
