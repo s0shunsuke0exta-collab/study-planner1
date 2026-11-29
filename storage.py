@@ -23,14 +23,29 @@ HEADERS = [
 ]
 
 
-def _get_worksheet():
+def _get_worksheet() -> gspread.Worksheet:
     """Streamlit Secrets の認証情報を使って対象ワークシートを取得する"""
-    creds_info = dict(st.secrets["gcp_service_account"])
+    if "gcp_service_account" not in st.secrets:
+        raise ValueError("Streamlit Secrets に [gcp_service_account] が設定されていません。")
+    if "gsheets" not in st.secrets:
+        raise ValueError("Streamlit Secrets に [gsheets] が設定されていません。")
+
+    raw_info = dict(st.secrets["gcp_service_account"])
+    creds_info: dict[str, Any] = {str(k).strip(): v for k, v in raw_info.items()}
+
+    if "private_key" in creds_info and isinstance(creds_info["private_key"], str):
+        pk = creds_info["private_key"].strip()
+        if "\\n" in pk and "\n" not in pk:
+            pk = pk.replace("\\n", "\n")
+        creds_info["private_key"] = pk
+
     creds = Credentials.from_service_account_info(creds_info, scopes=SCOPES)
     client = gspread.authorize(creds)
 
-    gsheets_cfg = st.secrets["gsheets"]
-    spreadsheet_id = str(gsheets_cfg["spreadsheet_id"]).strip()
+    gsheets_cfg = dict(st.secrets["gsheets"])
+    spreadsheet_id = str(gsheets_cfg.get("spreadsheet_id", "")).strip()
+    if not spreadsheet_id:
+        raise ValueError("Streamlit Secrets の [gsheets] に spreadsheet_id が設定されていません。")
     worksheet_name = str(gsheets_cfg.get("worksheet_name", "tasks")).strip() or "tasks"
 
     sh = client.open_by_key(spreadsheet_id)
@@ -40,10 +55,7 @@ def _get_worksheet():
         ws = sh.add_worksheet(title=worksheet_name, rows=500, cols=len(HEADERS))
 
     first_row = ws.row_values(1)
-    if not first_row:
-        ws.update("A1:I1", [HEADERS])
-    elif first_row != HEADERS:
-        # 既存ヘッダーが一部異なる場合でも安全に扱えるよう先頭行を整える
+    if not first_row or first_row != HEADERS:
         ws.update("A1:I1", [HEADERS])
 
     return ws
@@ -66,7 +78,7 @@ def _parse_int(val: Any, default: int = 30) -> int:
 
 
 def _row_to_task(row: list[str]) -> dict[str, Any] | None:
-    padded = list(row) + [""] * (len(HEADERS) - len(row))
+    padded = list(row) + [""] * max(0, len(HEADERS) - len(row))
     task_id = str(padded[0]).strip()
     student_id = str(padded[1]).strip()
     title = str(padded[2]).strip()
@@ -129,7 +141,7 @@ def _invalidate_cache() -> None:
 
 
 def list_all_tasks() -> list[dict[str, Any]]:
-    """全生徒のタスク一覧を取得する（教員側表示用にも利用可能）"""
+    """全生徒のタスク一覧を取得する"""
     return _load_all_tasks_cached()
 
 
@@ -210,7 +222,7 @@ def update_task(
     start_time: str,
     minutes_needed: int,
 ) -> bool:
-    """タスクの内容（タイトル・教科・日付・開始時刻・所要時間）を修正する"""
+    """タスクの内容を修正する"""
     ws = _get_worksheet()
     values = ws.get_all_values()
     target_sid = str(student_id).strip()
