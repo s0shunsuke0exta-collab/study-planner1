@@ -1,61 +1,155 @@
-import sqlite3
 from datetime import date
-from typing import Any, Dict, List
+from typing import Any
+import uuid
+import gspread
+from google.oauth2.service_account import Credentials
+import streamlit as st
 
-DB_PATH = "study_plans.db"
+SCOPES = [
+    "https://www.googleapis.com/auth/spreadsheets",
+    "https://www.googleapis.com/auth/drive",
+]
 
-
-def get_connection() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    return conn
-
-
-def init_db() -> None:
-    """必要なテーブルを初期化（既存テーブルがある場合は必要に応じてカラムを追加）"""
-    with get_connection() as conn:
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS tasks (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                student_id TEXT NOT NULL,
-                title TEXT NOT NULL,
-                subject TEXT NOT NULL DEFAULT 'その他',
-                total_minutes INTEGER NOT NULL,
-                remaining_minutes INTEGER NOT NULL,
-                due_date TEXT NOT NULL,
-                start_time TEXT NOT NULL DEFAULT '17:00',
-                is_completed INTEGER NOT NULL DEFAULT 0
-            )
-            """
-        )
-        cols = [row["name"] for row in conn.execute("PRAGMA table_info(tasks)").fetchall()]
-        if "is_completed" not in cols:
-            conn.execute("ALTER TABLE tasks ADD COLUMN is_completed INTEGER NOT NULL DEFAULT 0")
-        if "remaining_minutes" not in cols:
-            conn.execute("ALTER TABLE tasks ADD COLUMN remaining_minutes INTEGER NOT NULL DEFAULT 60")
-        if "start_time" not in cols:
-            conn.execute("ALTER TABLE tasks ADD COLUMN start_time TEXT NOT NULL DEFAULT '17:00'")
-        if "subject" not in cols:
-            conn.execute("ALTER TABLE tasks ADD COLUMN subject TEXT NOT NULL DEFAULT 'その他'")
-        conn.commit()
+HEADERS = [
+    "id",
+    "student_id",
+    "title",
+    "subject",
+    "due_date",
+    "start_time",
+    "total_minutes",
+    "remaining_minutes",
+    "is_completed",
+]
 
 
-def list_tasks(student_id: str) -> List[Dict[str, Any]]:
-    """指定した生徒IDのタスク一覧を取得"""
-    init_db()
-    with get_connection() as conn:
-        rows = conn.execute(
-            """
-            SELECT id, student_id, title, subject, total_minutes, remaining_minutes,
-                   due_date, start_time, is_completed
-            FROM tasks
-            WHERE student_id = ?
-            ORDER BY is_completed ASC, due_date ASC, start_time ASC, id ASC
-            """,
-            (student_id,),
-        ).fetchall()
-    return [dict(r) for r in rows]
+def _get_worksheet():
+    """Streamlit Secrets の認証情報を使って対象ワークシートを取得する"""
+    creds_info = dict(st.secrets["gcp_service_account"])
+    creds = Credentials.from_service_account_info(creds_info, scopes=SCOPES)
+    client = gspread.authorize(creds)
+
+    gsheets_cfg = st.secrets["gsheets"]
+    spreadsheet_id = str(gsheets_cfg["spreadsheet_id"]).strip()
+    worksheet_name = str(gsheets_cfg.get("worksheet_name", "tasks")).strip() or "tasks"
+
+    sh = client.open_by_key(spreadsheet_id)
+    try:
+        ws = sh.worksheet(worksheet_name)
+    except gspread.WorksheetNotFound:
+        ws = sh.add_worksheet(title=worksheet_name, rows=500, cols=len(HEADERS))
+
+    first_row = ws.row_values(1)
+    if not first_row:
+        ws.update("A1:I1", [HEADERS])
+    elif first_row != HEADERS:
+        # 既存ヘッダーが一部異なる場合でも安全に扱えるよう先頭行を整える
+        ws.update("A1:I1", [HEADERS])
+
+    return ws
+
+
+def _parse_bool(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(int(val))
+    s = str(val or "").strip().lower()
+    return s in {"true", "1", "yes", "y", "完了"}
+
+
+def _parse_int(val: Any, default: int = 30) -> int:
+    try:
+        return int(float(str(val).strip()))
+    except Exception:
+        return default
+
+
+def _row_to_task(row: list[str]) -> dict[str, Any] | None:
+    padded = list(row) + [""] * (len(HEADERS) - len(row))
+    task_id = str(padded[0]).strip()
+    student_id = str(padded[1]).strip()
+    title = str(padded[2]).strip()
+    if not task_id or not title:
+        return None
+
+    subject = str(padded[3]).strip() or "その他"
+    due_date = str(padded[4]).strip() or date.today().isoformat()
+    start_time = str(padded[5]).strip() or "18:00"
+    total_minutes = max(15, _parse_int(padded[6], 30))
+    remaining_minutes = max(0, _parse_int(padded[7], total_minutes))
+    is_completed = _parse_bool(padded[8])
+
+    return {
+        "id": task_id,
+        "student_id": student_id,
+        "title": title,
+        "subject": subject,
+        "due_date": due_date,
+        "start_time": start_time,
+        "total_minutes": total_minutes,
+        "remaining_minutes": remaining_minutes,
+        "is_completed": is_completed,
+    }
+
+
+def _task_to_row(task: dict[str, Any]) -> list[Any]:
+    mins = max(15, _parse_int(task.get("total_minutes") or task.get("remaining_minutes"), 30))
+    is_done = bool(task.get("is_completed"))
+    rem = 0 if is_done else max(0, _parse_int(task.get("remaining_minutes"), mins))
+    return [
+        str(task["id"]),
+        str(task["student_id"]).strip(),
+        str(task["title"]).strip(),
+        str(task.get("subject") or "その他").strip() or "その他",
+        str(task.get("due_date") or date.today().isoformat()).strip(),
+        str(task.get("start_time") or "18:00").strip() or "18:00",
+        mins,
+        rem,
+        "TRUE" if is_done else "FALSE",
+    ]
+
+
+@st.cache_data(ttl=10, show_spinner=False)
+def _load_all_tasks_cached(_cache_bust: int = 0) -> list[dict[str, Any]]:
+    ws = _get_worksheet()
+    values = ws.get_all_values()
+    if len(values) <= 1:
+        return []
+    tasks: list[dict[str, Any]] = []
+    for row in values[1:]:
+        parsed = _row_to_task(row)
+        if parsed is not None:
+            tasks.append(parsed)
+    return tasks
+
+
+def _invalidate_cache() -> None:
+    _load_all_tasks_cached.clear()
+
+
+def list_all_tasks() -> list[dict[str, Any]]:
+    """全生徒のタスク一覧を取得する（教員側表示用にも利用可能）"""
+    return _load_all_tasks_cached()
+
+
+def list_student_ids() -> list[str]:
+    """登録されている生徒IDの一覧を重複なしで返す"""
+    all_tasks = list_all_tasks()
+    seen: list[str] = []
+    for t in all_tasks:
+        sid = str(t.get("student_id") or "").strip()
+        if sid and sid not in seen:
+            seen.append(sid)
+    return seen
+
+
+def list_tasks(student_id: str) -> list[dict[str, Any]]:
+    """指定した生徒IDのタスク一覧を取得する"""
+    target_id = str(student_id or "").strip()
+    if not target_id:
+        return []
+    return [t for t in list_all_tasks() if t.get("student_id") == target_id]
 
 
 def add_task(
@@ -63,87 +157,92 @@ def add_task(
     title: str,
     minutes_needed: int,
     subject: str = "その他",
-    due_date: str = "",
-    start_time: str = "17:00",
-) -> None:
-    """新しいタスクを追加"""
-    init_db()
-    due_str = due_date or date.today().isoformat()
-    subj_str = (subject or "その他").strip()
-    start_str = (start_time or "17:00").strip()
-    mins = max(0, int(minutes_needed))
-    completed = 1 if mins == 0 else 0
-    with get_connection() as conn:
-        conn.execute(
-            """
-            INSERT INTO tasks (
-                student_id, title, subject, total_minutes, remaining_minutes,
-                due_date, start_time, is_completed
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (student_id, title.strip(), subj_str, mins, mins, due_str, start_str, completed),
-        )
-        conn.commit()
+    due_date: str | None = None,
+    start_time: str = "18:00",
+) -> str:
+    """新しいタスクを追加してタスクIDを返す"""
+    ws = _get_worksheet()
+    task_id = uuid.uuid4().hex[:8]
+    mins = max(15, int(minutes_needed))
+    new_task = {
+        "id": task_id,
+        "student_id": str(student_id).strip(),
+        "title": str(title).strip(),
+        "subject": (subject or "その他").strip() or "その他",
+        "due_date": (due_date or date.today().isoformat()).strip(),
+        "start_time": (start_time or "18:00").strip() or "18:00",
+        "total_minutes": mins,
+        "remaining_minutes": mins,
+        "is_completed": False,
+    }
+    ws.append_row(_task_to_row(new_task), value_input_option="USER_ENTERED")
+    _invalidate_cache()
+    return task_id
 
 
-def update_remaining_minutes(student_id: str, task_id: int, remaining_minutes: int) -> None:
-    """残り時間を変更（0分になったら完了扱いにする）"""
-    init_db()
-    mins = max(0, int(remaining_minutes))
-    completed = 1 if mins == 0 else 0
-    with get_connection() as conn:
-        conn.execute(
-            """
-            UPDATE tasks
-            SET remaining_minutes = ?, is_completed = ?
-            WHERE id = ? AND student_id = ?
-            """,
-            (mins, completed, task_id, student_id),
-        )
-        conn.commit()
+def toggle_task_completed(student_id: str, task_id: int | str, is_completed: bool) -> bool:
+    """タスクの完了状態を更新する"""
+    ws = _get_worksheet()
+    values = ws.get_all_values()
+    target_sid = str(student_id).strip()
+    target_tid = str(task_id).strip()
+
+    for idx, row in enumerate(values[1:], start=2):
+        parsed = _row_to_task(row)
+        if parsed and parsed["id"] == target_tid and parsed["student_id"] == target_sid:
+            parsed["is_completed"] = bool(is_completed)
+            if is_completed:
+                parsed["remaining_minutes"] = 0
+            else:
+                parsed["remaining_minutes"] = parsed["total_minutes"]
+            ws.update(f"A{idx}:I{idx}", [_task_to_row(parsed)], value_input_option="USER_ENTERED")
+            _invalidate_cache()
+            return True
+    return False
 
 
-def toggle_task_completed(student_id: str, task_id: int, completed: bool) -> None:
-    """タスクの完了状態を切り替え（完了時は残り時間0、未完了に戻すときは元の合計時間または60分を復元）"""
-    init_db()
-    with get_connection() as conn:
-        row = conn.execute(
-            """
-            SELECT total_minutes, remaining_minutes
-            FROM tasks
-            WHERE id = ? AND student_id = ?
-            """,
-            (task_id, student_id),
-        ).fetchone()
-        if not row:
-            return
+def update_task(
+    student_id: str,
+    task_id: int | str,
+    title: str,
+    subject: str,
+    due_date: str,
+    start_time: str,
+    minutes_needed: int,
+) -> bool:
+    """タスクの内容（タイトル・教科・日付・開始時刻・所要時間）を修正する"""
+    ws = _get_worksheet()
+    values = ws.get_all_values()
+    target_sid = str(student_id).strip()
+    target_tid = str(task_id).strip()
 
-        if completed:
-            new_remaining = 0
-            new_completed = 1
-        else:
-            restored = row["total_minutes"] if row["total_minutes"] > 0 else 60
-            new_remaining = row["remaining_minutes"] if row["remaining_minutes"] > 0 else restored
-            new_completed = 0
-
-        conn.execute(
-            """
-            UPDATE tasks
-            SET remaining_minutes = ?, is_completed = ?
-            WHERE id = ? AND student_id = ?
-            """,
-            (new_remaining, new_completed, task_id, student_id),
-        )
-        conn.commit()
+    for idx, row in enumerate(values[1:], start=2):
+        parsed = _row_to_task(row)
+        if parsed and parsed["id"] == target_tid and parsed["student_id"] == target_sid:
+            mins = max(15, int(minutes_needed))
+            parsed["title"] = str(title).strip()
+            parsed["subject"] = (subject or "その他").strip() or "その他"
+            parsed["due_date"] = str(due_date).strip()
+            parsed["start_time"] = (start_time or "18:00").strip() or "18:00"
+            parsed["total_minutes"] = mins
+            parsed["remaining_minutes"] = 0 if parsed["is_completed"] else mins
+            ws.update(f"A{idx}:I{idx}", [_task_to_row(parsed)], value_input_option="USER_ENTERED")
+            _invalidate_cache()
+            return True
+    return False
 
 
-def delete_task(student_id: str, task_id: int) -> None:
-    """タスクを削除"""
-    init_db()
-    with get_connection() as conn:
-        conn.execute(
-            "DELETE FROM tasks WHERE id = ? AND student_id = ?",
-            (task_id, student_id),
-        )
-        conn.commit()
+def delete_task(student_id: str, task_id: int | str) -> bool:
+    """指定したタスクを削除する"""
+    ws = _get_worksheet()
+    values = ws.get_all_values()
+    target_sid = str(student_id).strip()
+    target_tid = str(task_id).strip()
+
+    for idx, row in enumerate(values[1:], start=2):
+        parsed = _row_to_task(row)
+        if parsed and parsed["id"] == target_tid and parsed["student_id"] == target_sid:
+            ws.delete_rows(idx)
+            _invalidate_cache()
+            return True
+    return False
