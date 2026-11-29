@@ -1,9 +1,9 @@
 from datetime import date, datetime, time, timedelta
-import hmac
 import streamlit as st
 import streamlit.components.v1 as components
 from storage import (
     add_task,
+    authenticate_or_register_user,
     delete_task,
     list_tasks,
     toggle_task_completed,
@@ -93,41 +93,6 @@ st.markdown(
     """,
     unsafe_allow_html=True,
 )
-
-
-def _get_password_for_id(user_id: str) -> str:
-    """Secrets から指定IDに対応するパスワードを取得する"""
-    uid = str(user_id or "").strip()
-    if not uid:
-        return ""
-    try:
-        for section in ("student_passwords", "passwords", "auth"):
-            sec = st.secrets.get(section)
-            if sec and uid in sec:
-                return str(sec[uid]).strip()
-        if uid in st.secrets:
-            return str(st.secrets[uid]).strip()
-    except Exception:
-        pass
-    return ""
-
-
-def _check_credentials(user_id: str, password: str) -> tuple[bool, str]:
-    """IDとパスワードの組み合わせを検証する"""
-    uid = str(user_id or "").strip()
-    pw = str(password or "").strip()
-    if not uid:
-        return False, "IDを入力してください。"
-    if not pw:
-        return False, "パスワードを入力してください。"
-
-    expected = _get_password_for_id(uid)
-    if not expected:
-        return False, "IDまたはパスワードが正しくありません。"
-
-    if hmac.compare_digest(pw, expected):
-        return True, ""
-    return False, "IDまたはパスワードが正しくありません。"
 
 
 def get_monday_of_week(target_day: date) -> date:
@@ -380,29 +345,35 @@ def render_weekly_calendar_html(
     )
 
 
-# --- ID・パスワード入力画面 ---
+# --- ID・パスワード入力画面（初回入力がそのままパスワードとして登録される） ---
 if "logged_in_id" not in st.session_state:
     st.session_state["logged_in_id"] = ""
 
 if not st.session_state["logged_in_id"]:
     st.title("📘 学習計画マネージャー")
-    st.caption("IDとパスワードを入力して開いてください。")
+    st.caption("IDとパスワードを入力して開いてください（初めて使うIDは、最初に入力したパスワードが登録されます）。")
 
     with st.form("login_form", clear_on_submit=False):
-        input_id = st.text_input("ID（生徒ID）", value=st.session_state.get("student_id", ""))
+        input_id = st.text_input("ID", value=st.session_state.get("student_id", ""))
         input_pw = st.text_input("パスワード", type="password")
         login_btn = st.form_submit_button("開く", use_container_width=True)
 
     if login_btn:
-        ok, err_msg = _check_credentials(input_id, input_pw)
+        try:
+            ok, msg = authenticate_or_register_user(input_id, input_pw)
+        except Exception as e:
+            st.error(f"認証処理でエラーが発生しました: {e}")
+            ok, msg = False, ""
+
         if ok:
             clean_id = input_id.strip()
             st.session_state["logged_in_id"] = clean_id
             st.session_state["student_id"] = clean_id
             st.session_state["editing_task_id"] = None
+            st.session_state["auth_notice"] = msg
             st.rerun()
-        else:
-            st.error(err_msg)
+        elif msg:
+            st.error(msg)
 
     st.stop()
 
@@ -418,6 +389,9 @@ with top_col2:
         st.session_state["logged_in_id"] = ""
         st.session_state["editing_task_id"] = None
         st.rerun()
+
+if st.session_state.get("auth_notice"):
+    st.info(st.session_state.pop("auth_notice"))
 
 # --- 新しい予定を追加フォーム ---
 with st.expander("➕ 新しい予定を追加", expanded=False):
