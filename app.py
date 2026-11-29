@@ -1,14 +1,13 @@
 from datetime import date, datetime, time, timedelta
-import sqlite3
-from pathlib import Path
+import hmac
 import streamlit as st
 import streamlit.components.v1 as components
-import storage
 from storage import (
     add_task,
     delete_task,
     list_tasks,
     toggle_task_completed,
+    update_task,
 )
 
 st.set_page_config(page_title="学習計画マネージャー", page_icon="📘", layout="wide")
@@ -96,6 +95,40 @@ st.markdown(
 )
 
 
+def get_student_passwords_map() -> dict[str, str]:
+    """Streamlit Secrets から生徒IDごとのパスワード辞書を取得する"""
+    try:
+        raw = st.secrets.get("student_passwords") or st.secrets.get("passwords") or {}
+        return {str(k).strip(): str(v).strip() for k, v in dict(raw).items() if str(k).strip()}
+    except Exception:
+        return {}
+
+
+def verify_student_password(student_id: str, password_input: str) -> tuple[bool, str]:
+    """
+    指定された生徒IDに対して入力パスワードを検証する。
+    戻り値: (認証成功か, メッセージ)
+    """
+    sid = str(student_id or "").strip()
+    pw_map = get_student_passwords_map()
+
+    if not pw_map:
+        return False, "Streamlit Secrets に [student_passwords] が設定されていません。管理者にパスワード設定を確認してください。"
+
+    if sid not in pw_map or not pw_map[sid]:
+        return False, f"生徒ID「{sid}」のパスワードが登録されていません。"
+
+    expected = pw_map[sid]
+    actual = str(password_input or "").strip()
+    if not actual:
+        return False, "パスワードを入力してください。"
+
+    if hmac.compare_digest(actual, expected):
+        return True, "認証に成功しました。"
+
+    return False, "パスワードが正しくありません。"
+
+
 def get_monday_of_week(target_day: date) -> date:
     """指定日が属する週の月曜日を返す（月曜=0 〜 日曜=6）"""
     return target_day - timedelta(days=target_day.weekday())
@@ -128,12 +161,10 @@ def save_task_edits(
     start_time_str: str,
     minutes_needed: int,
 ) -> bool:
-    """
-    タスクの開始時刻・所要時間（および関連項目）を保存する。
-    """
-    if hasattr(storage, "update_task"):
-        try:
-            storage.update_task(
+    """タスクの開始時刻・所要時間（および関連項目）を Google Sheets に保存する"""
+    try:
+        return bool(
+            update_task(
                 student_id=student_id,
                 task_id=task_id,
                 title=title,
@@ -142,77 +173,9 @@ def save_task_edits(
                 start_time=start_time_str,
                 minutes_needed=minutes_needed,
             )
-            return True
-        except TypeError:
-            try:
-                storage.update_task(student_id, task_id, title, subject, due_date, start_time_str, minutes_needed)
-                return True
-            except Exception:
-                pass
-        except Exception:
-            pass
-
-    if hasattr(storage, "edit_task"):
-        try:
-            storage.edit_task(
-                student_id=student_id,
-                task_id=task_id,
-                title=title,
-                subject=subject,
-                due_date=due_date,
-                start_time=start_time_str,
-                minutes_needed=minutes_needed,
-            )
-            return True
-        except Exception:
-            pass
-
-    db_path = getattr(storage, "DB_PATH", None) or Path("study_plans.db")
-    if Path(db_path).exists():
-        try:
-            conn = sqlite3.connect(str(db_path))
-            cur = conn.cursor()
-            cur.execute("PRAGMA table_info(tasks)")
-            cols = {row[1] for row in cur.fetchall()}
-            set_clauses = []
-            params = []
-            if "title" in cols:
-                set_clauses.append("title = ?")
-                params.append(title)
-            if "subject" in cols:
-                set_clauses.append("subject = ?")
-                params.append(subject)
-            if "due_date" in cols:
-                set_clauses.append("due_date = ?")
-                params.append(due_date)
-            if "start_time" in cols:
-                set_clauses.append("start_time = ?")
-                params.append(start_time_str)
-            if "total_minutes" in cols:
-                set_clauses.append("total_minutes = ?")
-                params.append(minutes_needed)
-            if "remaining_minutes" in cols:
-                set_clauses.append("remaining_minutes = ?")
-                params.append(minutes_needed)
-
-            if set_clauses:
-                where_sql = "id = ?"
-                where_params = [task_id]
-                if "student_id" in cols:
-                    where_sql += " AND student_id = ?"
-                    where_params.append(student_id)
-                cur.execute(
-                    f"UPDATE tasks SET {', '.join(set_clauses)} WHERE {where_sql}",
-                    params + where_params,
-                )
-                conn.commit()
-                conn.close()
-                return True
-            conn.close()
-        except Exception:
-            pass
-
-    return False
+        )
+    except Exception:
+        return False
 
 
 def format_minutes_label(minutes: int) -> str:
@@ -416,8 +379,11 @@ def render_weekly_calendar_html(
     )
 
 
-# --- 上部ヘッダー（生徒ID・表示スタイル切替） ---
-top_col1, top_col2, top_col3 = st.columns([2, 2, 1])
+# --- 上部ヘッダー（生徒ID・パスワード認証） ---
+if "authed_student_id" not in st.session_state:
+    st.session_state["authed_student_id"] = ""
+
+top_col1, top_col2 = st.columns([3, 1])
 
 with top_col1:
     student_id = st.text_input(
@@ -428,19 +394,40 @@ with top_col1:
     st.session_state["student_id"] = student_id
 
 with top_col2:
-    view_mode = st.radio(
-        "表示スタイル",
-        options=["週間スケジュール表（横:日 / 縦:時間）", "スマホ向け（1日縦リスト）"],
-        horizontal=True,
-    )
-
-with top_col3:
     st.caption("現在の対象ID")
     st.markdown(f"**`{student_id or '未入力'}`**")
 
 if not student_id:
     st.info("生徒IDを入力してください。")
     st.stop()
+
+is_authenticated = st.session_state.get("authed_student_id") == student_id
+
+if not is_authenticated:
+    with st.form(f"student_auth_form_{student_id}", clear_on_submit=True):
+        st.markdown(f"**生徒ID「`{student_id}`」のパスワードを入力してください**")
+        password_input = st.text_input("パスワード", type="password")
+        auth_submitted = st.form_submit_button("認証して表示", use_container_width=True)
+
+    if auth_submitted:
+        ok, msg = verify_student_password(student_id, password_input)
+        if ok:
+            st.session_state["authed_student_id"] = student_id
+            st.session_state["editing_task_id"] = None
+            st.rerun()
+        else:
+            st.error(msg)
+
+    st.stop()
+
+auth_bar_left, auth_bar_right = st.columns([4, 1])
+with auth_bar_left:
+    st.success(f"生徒ID「`{student_id}`」で認証済みです。")
+with auth_bar_right:
+    if st.button("ログアウト", key=f"logout_{student_id}", use_container_width=True):
+        st.session_state["authed_student_id"] = ""
+        st.session_state["editing_task_id"] = None
+        st.rerun()
 
 # --- 新しい予定を追加フォーム ---
 with st.expander("➕ 新しい予定を追加", expanded=False):
@@ -701,53 +688,12 @@ with opt_col3:
 if end_hour <= start_hour:
     st.warning("スケジュール終了時刻は開始時刻より後の時刻を選んでください。")
 else:
-    if view_mode == "週間スケジュール表（横:日 / 縦:時間）":
-        cal_html = render_weekly_calendar_html(
-            days=days_7,
-            tasks=tasks,
-            daily_totals=daily_totals,
-            start_hour=start_hour,
-            end_hour=end_hour,
-            interval_minutes=interval_minutes,
-        )
-        st.markdown(cal_html, unsafe_allow_html=True)
-    else:
-        selected_date = st.date_input(
-            "確認する日を選ぶ（月〜日）",
-            value=days_7[0],
-            min_value=days_7[0],
-            max_value=days_7[-1],
-        )
-        day_tasks = sorted(
-            [t for t in tasks if t.get("due_date") == selected_date.isoformat()],
-            key=lambda x: parse_start_hm(x.get("start_time") or DEFAULT_TASK_START_STR),
-        )
-        day_label = f"{selected_date.strftime('%m/%d')}（{WEEKDAY_LABELS[selected_date.weekday()]}）"
-
-        with st.container(border=True):
-            st.markdown(f"### 📌 {day_label} の予定（合計：{format_minutes_label(daily_totals.get(selected_date, 0))}）")
-            if not day_tasks:
-                st.caption("この日に登録された予定はありません。")
-            else:
-                for t in day_tasks:
-                    hh, mm = parse_start_hm(t.get("start_time") or DEFAULT_TASK_START_STR)
-                    duration = get_task_duration_minutes(t)
-                    end_dt = datetime(2000, 1, 1, hh, mm) + timedelta(minutes=duration)
-                    time_range = f"{hh:02d}:{mm:02d}〜{end_dt.strftime('%H:%M')}"
-                    subj = t.get("subject") or "その他"
-                    is_done = bool(t.get("is_completed"))
-                    prefix = "✅ [完了] " if is_done else ""
-                    label = f"{prefix}[{subj}] {t['title']} ({duration}分)"
-
-                    if is_done:
-                        st.markdown(
-                            f'<div style="background-color:#ecfdf5; border-left:4px solid #10b981; padding:6px 10px; border-radius:6px; margin-bottom:6px; color:#065f46;">'
-                            f'<strong>{time_range}</strong>：{label}</div>',
-                            unsafe_allow_html=True,
-                        )
-                    else:
-                        st.markdown(
-                            f'<div style="background-color:#eff6ff; border-left:4px solid #3b82f6; padding:6px 10px; border-radius:6px; margin-bottom:6px; color:#1e3a8a;">'
-                            f'<strong>{time_range}</strong>：{label}</div>',
-                            unsafe_allow_html=True,
-                        )
+    cal_html = render_weekly_calendar_html(
+        days=days_7,
+        tasks=tasks,
+        daily_totals=daily_totals,
+        start_hour=start_hour,
+        end_hour=end_hour,
+        interval_minutes=interval_minutes,
+    )
+    st.markdown(cal_html, unsafe_allow_html=True)
