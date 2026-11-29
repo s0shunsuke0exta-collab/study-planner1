@@ -1,4 +1,5 @@
 from datetime import date, datetime, time, timedelta
+from zoneinfo import ZoneInfo
 import streamlit as st
 import streamlit.components.v1 as components
 from storage import (
@@ -11,6 +12,8 @@ from storage import (
 )
 
 st.set_page_config(page_title="学習計画マネージャー", page_icon="📘", layout="wide")
+
+JST = ZoneInfo("Asia/Tokyo")
 
 WEEKDAY_LABELS = ["月", "火", "水", "木", "金", "土", "日"]
 SUBJECT_OPTIONS = ["英語", "数学", "国語", "理科", "地歴公民", "情報", "その他"]
@@ -93,6 +96,11 @@ st.markdown(
     """,
     unsafe_allow_html=True,
 )
+
+
+def get_today_jst() -> date:
+    """日本時間（JST）における本日の日付を返す"""
+    return datetime.now(JST).date()
 
 
 def get_monday_of_week(target_day: date) -> date:
@@ -244,7 +252,12 @@ def render_weekly_calendar_html(
     day_cols_html = []
     for d in days:
         is_today = highlight_day is not None and d == highlight_day
-        today_badge = ' <span style="font-size:10.5px; background:#dbeafe; color:#1d4ed8; padding:1px 5px; border-radius:4px;">今日</span>' if is_today else ""
+        today_badge = (
+            ' <span style="font-size:10.5px; background:#dbeafe; color:#1d4ed8; '
+            'padding:1px 5px; border-radius:4px;">今日</span>'
+            if is_today
+            else ""
+        )
         header_label = f"{d.strftime('%m/%d')}({WEEKDAY_LABELS[d.weekday()]}){today_badge}"
         header_bg = "#e0f2fe" if is_today else "#f1f5f9"
         day_mins = daily_totals.get(d, 0)
@@ -349,7 +362,7 @@ def render_weekly_calendar_html(
     )
 
 
-today = date.today()
+today = get_today_jst()
 
 # --- ID・パスワード入力画面（初回入力がそのままパスワードとして登録される） ---
 if "logged_in_id" not in st.session_state:
