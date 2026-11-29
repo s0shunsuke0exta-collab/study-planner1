@@ -1,6 +1,4 @@
 from datetime import date, datetime
-import hashlib
-import os
 from typing import Any
 import uuid
 import gspread
@@ -25,7 +23,7 @@ HEADERS = [
 ]
 
 CREDENTIALS_WORKSHEET_NAME = "credentials"
-CREDENTIALS_HEADERS = ["student_id", "password_hash", "updated_at"]
+CREDENTIALS_HEADERS = ["student_id", "password", "updated_at"]
 
 
 def _get_spreadsheet() -> gspread.Spreadsheet:
@@ -74,7 +72,7 @@ def _get_worksheet() -> gspread.Worksheet:
 
 
 def _get_credentials_worksheet() -> gspread.Worksheet:
-    """IDとパスワード（ハッシュ）を保存するワークシートを取得・作成する"""
+    """IDとパスワードを保存するワークシートを取得・作成する"""
     sh = _get_spreadsheet()
     try:
         ws = sh.worksheet(CREDENTIALS_WORKSHEET_NAME)
@@ -92,34 +90,10 @@ def _get_credentials_worksheet() -> gspread.Worksheet:
     return ws
 
 
-def _hash_password(password: str, salt_hex: str | None = None) -> str:
-    """パスワードをソルト付きPBKDF2ハッシュ文字列にする（形式: salt$hash）"""
-    pw = str(password)
-    if salt_hex is None:
-        salt = os.urandom(16)
-    else:
-        salt = bytes.fromhex(salt_hex)
-    digest = hashlib.pbkdf2_hmac("sha256", pw.encode("utf-8"), salt, 120_000)
-    return f"{salt.hex()}${digest.hex()}"
-
-
-def _verify_password_hash(password: str, stored_value: str) -> bool:
-    """保存された 'salt$hash' と入力パスワードを照合する"""
-    if not stored_value or "$" not in stored_value:
-        return False
-    salt_hex, expected_hex = stored_value.split("$", 1)
-    try:
-        computed = _hash_password(password, salt_hex=salt_hex)
-        _, actual_hex = computed.split("$", 1)
-        return hashlib.compare_digest(actual_hex, expected_hex)
-    except Exception:
-        return False
-
-
 def authenticate_or_register_user(user_id: str, password: str) -> tuple[bool, str]:
     """
     IDとパスワードを検証する。
-    - 未登録のIDの場合：最初に入力したパスワードを登録して認証成功とする
+    - 未登録のIDの場合：最初に入力したパスワードをそのまま登録して認証成功とする
     - 登録済みのIDの場合：登録済みパスワードと一致すれば認証成功とする
     """
     uid = str(user_id or "").strip()
@@ -135,17 +109,16 @@ def authenticate_or_register_user(user_id: str, password: str) -> tuple[bool, st
 
     for row in values[1:]:
         row_uid = str(row[0]).strip() if len(row) > 0 else ""
-        row_hash = str(row[1]).strip() if len(row) > 1 else ""
+        row_pw = str(row[1]).strip() if len(row) > 1 else ""
         if row_uid == uid:
-            if not row_hash:
+            if not row_pw:
                 return False, "パスワード情報が破損しています。管理者に確認してください。"
-            if _verify_password_hash(pw, row_hash):
+            if pw == row_pw:
                 return True, "ログインしました。"
             return False, "パスワードが正しくありません。"
 
-    new_hash = _hash_password(pw)
     now_str = datetime.now().isoformat(timespec="seconds")
-    ws.append_row([uid, new_hash, now_str], value_input_option="USER_ENTERED")
+    ws.append_row([uid, pw, now_str], value_input_option="USER_ENTERED")
     return True, "初回パスワードを設定して開きました。"
 
 
