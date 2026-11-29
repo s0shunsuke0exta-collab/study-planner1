@@ -201,6 +201,7 @@ def render_weekly_calendar_html(
     start_hour: int = DEFAULT_START_HOUR,
     end_hour: int = DEFAULT_END_HOUR,
     interval_minutes: int = 60,
+    highlight_day: date | None = None,
 ) -> str:
     """
     横：日にち（月〜日の7日間）、縦：時間（1時間ごと / 30分ごと / 15分ごと）のスケジュールHTMLを生成する。
@@ -242,7 +243,10 @@ def render_weekly_calendar_html(
 
     day_cols_html = []
     for d in days:
-        header_label = f"{d.strftime('%m/%d')}({WEEKDAY_LABELS[d.weekday()]})"
+        is_today = highlight_day is not None and d == highlight_day
+        today_badge = ' <span style="font-size:10.5px; background:#dbeafe; color:#1d4ed8; padding:1px 5px; border-radius:4px;">今日</span>' if is_today else ""
+        header_label = f"{d.strftime('%m/%d')}({WEEKDAY_LABELS[d.weekday()]}){today_badge}"
+        header_bg = "#e0f2fe" if is_today else "#f1f5f9"
         day_mins = daily_totals.get(d, 0)
         footer_label = f"合計: {format_minutes_label(day_mins)}"
 
@@ -313,7 +317,7 @@ def render_weekly_calendar_html(
         day_cols_html.append(
             f'<div style="flex:1; min-width:130px; border-right:1px solid #e2e8f0; background:#ffffff; display:flex; flex-direction:column;">'
             f'<div style="height:34px; display:flex; align-items:center; justify-content:center; '
-            f'font-weight:700; font-size:13px; color:#0f172a; background:#f1f5f9; '
+            f'font-weight:700; font-size:13px; color:#0f172a; background:{header_bg}; '
             f'border-bottom:1px solid #cbd5e1;">{header_label}</div>'
             f'<div style="position:relative; height:{body_height_px}px;">'
             f'{"".join(grid_lines)}{"".join(event_blocks)}</div>'
@@ -345,6 +349,8 @@ def render_weekly_calendar_html(
     )
 
 
+today = date.today()
+
 # --- ID・パスワード入力画面（初回入力がそのままパスワードとして登録される） ---
 if "logged_in_id" not in st.session_state:
     st.session_state["logged_in_id"] = ""
@@ -370,6 +376,7 @@ if not st.session_state["logged_in_id"]:
             st.session_state["logged_in_id"] = clean_id
             st.session_state["student_id"] = clean_id
             st.session_state["editing_task_id"] = None
+            st.session_state["week_offset"] = 0
             st.session_state["auth_notice"] = msg
             st.rerun()
         elif msg:
@@ -388,6 +395,7 @@ with top_col2:
     if st.button("閉じる（ログアウト）", use_container_width=True):
         st.session_state["logged_in_id"] = ""
         st.session_state["editing_task_id"] = None
+        st.session_state["week_offset"] = 0
         st.rerun()
 
 if st.session_state.get("auth_notice"):
@@ -403,7 +411,7 @@ with st.expander("➕ 新しい予定を追加", expanded=False):
         with c2:
             target_date = st.date_input(
                 "日付（1週間後以降も選択可能）",
-                value=date.today(),
+                value=today,
                 help="今日から1週間後・2週間後など任意の日付を選べます",
             )
         with c3:
@@ -498,7 +506,7 @@ with st.expander(expander_label, expanded=True):
                 try:
                     cur_due = date.fromisoformat(t["due_date"])
                 except Exception:
-                    cur_due = date.today()
+                    cur_due = today
                 subj_idx = SUBJECT_OPTIONS.index(subj) if subj in SUBJECT_OPTIONS else len(SUBJECT_OPTIONS) - 1
 
                 with st.form(f"edit_task_form_{student_id}_{tid}"):
@@ -554,7 +562,7 @@ st.divider()
 if "week_offset" not in st.session_state:
     st.session_state["week_offset"] = 0
 
-base_monday = get_monday_of_week(date.today())
+base_monday = get_monday_of_week(today)
 week_monday = base_monday + timedelta(weeks=int(st.session_state["week_offset"]))
 week_sunday = week_monday + timedelta(days=6)
 days_7 = [week_monday + timedelta(days=i) for i in range(7)]
@@ -659,5 +667,6 @@ else:
         start_hour=start_hour,
         end_hour=end_hour,
         interval_minutes=interval_minutes,
+        highlight_day=today,
     )
     st.markdown(cal_html, unsafe_allow_html=True)
